@@ -1,11 +1,14 @@
-# dot 발행 자동화: PR에 저장소 소유자가 '발행승인' 라벨을 붙이면
-# 머지(rebase) → Vercel 프로덕션 배포 완료 대기 → IndexNow 제출까지 무인 실행.
-# 안전장치: 소유자 계정이 붙인 라벨 + base가 main인 PR에서만 발동.
+# dot 발행 자동화 (v2 — 검토 커밋 고정):
+# 저장소 소유자가 PR에 `/발행승인 <커밋SHA>` 코멘트를 남기면
+# ①승인 SHA와 현재 PR head 일치 검증(불일치 시 중단·재승인 요구)
+# ②GitHub 머지 API에 sha를 전달해 서버측에서도 head 변경 시 거부(409)
+# ③이 머지에서 나온 머지 커밋 기준으로 Vercel 프로덕션 배포 대기
+# ④IndexNow 제출 → PR 완료 댓글. 브랜치는 자동 삭제하지 않음.
 name: Publish on approval
 
 on:
-  pull_request:
-    types: [labeled]
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: write
@@ -14,49 +17,74 @@ permissions:
 jobs:
   publish:
     if: >-
-      github.event.label.name == '발행승인' &&
+      github.event.issue.pull_request &&
       github.event.sender.login == 'Jongwook891207' &&
-      github.event.pull_request.base.ref == 'main'
+      startsWith(github.event.comment.body, '/발행승인')
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PR: ${{ github.event.issue.number }}
     steps:
-      - name: Merge PR (rebase)
+      - name: Validate approval SHA against PR head
         env:
-          GH_TOKEN: ${{ github.token }}
+          COMMENT: ${{ github.event.comment.body }}
         run: |
-          gh api --method PUT \
-            "/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/merge" \
-            -f merge_method=rebase
+          APPROVED=$(echo "$COMMENT" | grep -oE '\b[0-9a-f]{7,40}\b' | head -1 || true)
+          if [ -z "$APPROVED" ]; then
+            gh pr comment "$PR" --repo "$REPO" --body "⚠️ 승인 형식 오류: \`/발행승인 <검토한 커밋 SHA>\` 형태로 보내주세요. 머지하지 않았습니다."
+            exit 1
+          fi
+          HEAD_SHA=$(gh api "/repos/$REPO/pulls/$PR" --jq '.head.sha')
+          BASE=$(gh api "/repos/$REPO/pulls/$PR" --jq '.base.ref')
+          STATE=$(gh api "/repos/$REPO/pulls/$PR" --jq '.state')
+          if [ "$BASE" != "main" ] || [ "$STATE" != "open" ]; then
+            gh pr comment "$PR" --repo "$REPO" --body "⚠️ 발행 중단: PR 상태(state=$STATE, base=$BASE)가 조건에 맞지 않습니다. 이미 머지되었는지 먼저 확인하세요."
+            exit 1
+          fi
+          case "$HEAD_SHA" in
+            "$APPROVED"*) ;;
+            *)
+              gh pr comment "$PR" --repo "$REPO" --body "⛔ SHA 불일치로 발행을 중단했습니다. 승인된 커밋: \`$APPROVED\` / 현재 PR head: \`$HEAD_SHA\`. 원고가 변경되었으니 다시 검토한 뒤 현재 head SHA로 재승인해 주세요. 머지하지 않았습니다."
+              exit 1
+              ;;
+          esac
+          echo "HEAD_SHA=$HEAD_SHA" >> "$GITHUB_ENV"
+          echo "approved=$APPROVED head=$HEAD_SHA — 일치, 머지 진행"
 
-      - name: Delete head branch
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Merge PR (rebase, server-side SHA guard)
         run: |
-          gh api --method DELETE \
-            "/repos/${{ github.repository }}/git/refs/heads/${{ github.event.pull_request.head.ref }}"
+          RESP=$(gh api --method PUT "/repos/$REPO/pulls/$PR/merge" \
+            -f merge_method=rebase -f sha="$HEAD_SHA" 2>&1) || {
+            gh pr comment "$PR" --repo "$REPO" --body "⛔ 머지가 거부되었습니다(헤드 변경 또는 충돌 가능): $RESP — PR 머지 여부를 확인한 뒤 재승인하세요."
+            exit 1
+          }
+          echo "$RESP"
+          MERGE_SHA=$(gh api "/repos/$REPO/pulls/$PR" --jq '.merge_commit_sha')
+          echo "MERGE_SHA=$MERGE_SHA" >> "$GITHUB_ENV"
+          echo "merged as $MERGE_SHA"
 
-      - name: Checkout merged main
-        uses: actions/checkout@v4
-        with:
-          ref: main
-          fetch-depth: 0
-
-      - name: Wait for Vercel production deploy
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Wait for Vercel production deploy of the merge commit
         run: |
-          SHA=$(git rev-parse HEAD)
-          echo "waiting for Vercel status on $SHA"
+          echo "waiting for Vercel status on $MERGE_SHA"
           for i in $(seq 1 45); do
-            STATE=$(gh api "/repos/${{ github.repository }}/commits/$SHA/status" --jq '.state')
+            STATE=$(gh api "/repos/$REPO/commits/$MERGE_SHA/status" --jq '.state')
             echo "poll $i: $STATE"
             if [ "$STATE" = "success" ]; then exit 0; fi
             if [ "$STATE" = "failure" ] || [ "$STATE" = "error" ]; then
-              echo "Vercel deploy failed — IndexNow 제출을 중단합니다"; exit 1
+              gh pr comment "$PR" --repo "$REPO" --body "⚠️ 머지는 완료(\`$MERGE_SHA\`)되었지만 Vercel 배포가 실패했습니다. IndexNow는 제출하지 않았습니다. 배포 로그를 확인하세요."
+              exit 1
             fi
             sleep 20
           done
-          echo "deploy status timeout (15min) — IndexNow 제출을 중단합니다"; exit 1
+          gh pr comment "$PR" --repo "$REPO" --body "⚠️ 머지는 완료(\`$MERGE_SHA\`)되었지만 15분 내 배포 확인에 실패해 IndexNow를 제출하지 않았습니다."
+          exit 1
+
+      - name: Checkout merge commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.MERGE_SHA }}
+          fetch-depth: 0
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -71,10 +99,7 @@ jobs:
         run: npm run indexnow
 
       - name: Report on PR
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          SHA=$(git rev-parse --short HEAD)
-          gh pr comment "${{ github.event.pull_request.number }}" \
-            --repo "${{ github.repository }}" \
-            --body "🤖 발행 완료: main \`$SHA\` 머지 → Vercel 프로덕션 배포 확인 → IndexNow 제출까지 자동 실행되었습니다."
+          SHORT=$(echo "$MERGE_SHA" | cut -c1-7)
+          gh pr comment "$PR" --repo "$REPO" \
+            --body "🤖 발행 완료: 승인 SHA 검증 통과 → main \`$SHORT\` 머지 → 해당 머지 커밋의 Vercel 배포 확인 → IndexNow 제출. 브랜치는 보존되어 있습니다(필요 시 수동 삭제)."
