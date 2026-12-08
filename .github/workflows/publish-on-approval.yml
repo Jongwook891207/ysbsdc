@@ -1,0 +1,80 @@
+# dot 발행 자동화: PR에 저장소 소유자가 '발행승인' 라벨을 붙이면
+# 머지(rebase) → Vercel 프로덕션 배포 완료 대기 → IndexNow 제출까지 무인 실행.
+# 안전장치: 소유자 계정이 붙인 라벨 + base가 main인 PR에서만 발동.
+name: Publish on approval
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  publish:
+    if: >-
+      github.event.label.name == '발행승인' &&
+      github.event.sender.login == 'Jongwook891207' &&
+      github.event.pull_request.base.ref == 'main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge PR (rebase)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method PUT \
+            "/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/merge" \
+            -f merge_method=rebase
+
+      - name: Delete head branch
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method DELETE \
+            "/repos/${{ github.repository }}/git/refs/heads/${{ github.event.pull_request.head.ref }}"
+
+      - name: Checkout merged main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Wait for Vercel production deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHA=$(git rev-parse HEAD)
+          echo "waiting for Vercel status on $SHA"
+          for i in $(seq 1 45); do
+            STATE=$(gh api "/repos/${{ github.repository }}/commits/$SHA/status" --jq '.state')
+            echo "poll $i: $STATE"
+            if [ "$STATE" = "success" ]; then exit 0; fi
+            if [ "$STATE" = "failure" ] || [ "$STATE" = "error" ]; then
+              echo "Vercel deploy failed — IndexNow 제출을 중단합니다"; exit 1
+            fi
+            sleep 20
+          done
+          echo "deploy status timeout (15min) — IndexNow 제출을 중단합니다"; exit 1
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Submit IndexNow
+        run: npm run indexnow
+
+      - name: Report on PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHA=$(git rev-parse --short HEAD)
+          gh pr comment "${{ github.event.pull_request.number }}" \
+            --repo "${{ github.repository }}" \
+            --body "🤖 발행 완료: main \`$SHA\` 머지 → Vercel 프로덕션 배포 확인 → IndexNow 제출까지 자동 실행되었습니다."
