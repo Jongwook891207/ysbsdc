@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import { GoogleAnalytics } from "@next/third-parties/google";
+import { Analytics } from "@vercel/analytics/next";
 import { Header } from "@/components/layout/Header";
 import { Footer } from "@/components/layout/Footer";
 import { SmartFloatingBar } from "@/components/layout/SmartFloatingBar";
@@ -85,6 +86,12 @@ export default function RootLayout({
           GoogleAnalytics가 자동 수집하고, 전환 이벤트는 TrackedLink가 보낸다.
         */}
         {process.env.NEXT_PUBLIC_GA_ID && <GoogleAnalytics gaId={process.env.NEXT_PUBLIC_GA_ID} />}
+        {/*
+          Vercel Analytics — 프로덕션 번들에서만 이벤트를 전송하고, 로컬
+          개발에서는 자동으로 비활성화된다. Vercel 대시보드(프로젝트 →
+          Analytics)에서 Enable을 켜야 수집이 시작된다.
+        */}
+        <Analytics />
       </body>
     </html>
   );
