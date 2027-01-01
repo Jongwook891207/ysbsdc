@@ -44,10 +44,10 @@ export const PRICE_CATEGORIES: PriceCategory[] = [
     // 세 행마다 반복하지 않고, 이 카테고리 헤더 아래 한 번만 표시한다.
     categoryNote: "임플란트는 사용 제품에 따라 비용이 다릅니다. 아래에 제품별 비용을 구분해 안내합니다.",
     items: [
-      { name: "포인트 임플란트 일반(SA)", condition: "1개", price: 650000 },
-      { name: "포인트 임플란트 UV", condition: "1개", price: 750000 },
+      { name: "포인트 임플란트 일반(SA)", condition: "1개", price: 690000 },
+      { name: "포인트 임플란트 UV", condition: "1개", price: 850000 },
       // 사용자 지시: 이 세 행은 절대 하나의 가격 범위(예: 65~90만원)로 합치지 않는다.
-      { name: "오스템 임플란트(BA)", condition: "1개", price: 900000 },
+      { name: "오스템 임플란트(BA)", condition: "1개", price: 950000 },
       { name: "간단 골이식", condition: "부위당", price: 300000 },
       { name: "상악동 거상술", condition: "치조정 접근, 부위당", price: 400000 },
       { name: "임시틀니", condition: "악당", price: 200000 },
